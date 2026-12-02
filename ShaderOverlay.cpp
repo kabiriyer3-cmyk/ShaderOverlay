@@ -1,8 +1,8 @@
-// ShaderOverlay 1.2: post-processing overlay for games without ReShade support.
-// No injection: captures the monitor (DXGI Desktop Duplication), runs an HLSL
-// effect pass in D3D11, and presents it in a topmost, click-through window
-// that is excluded from capture (so it never re-processes itself).
-// The menu is a full-desktop, semi-transparent, always-on-top window.
+// ShaderOverlay 1.3: post-processing + 3D spatial lyrics overlay for games without ReShade support.
+// No injection: captures the monitor (DXGI Desktop Duplication), runs HLSL effect + Compute Shader
+// pseudo-depth/optical-flow/visual-odometry passes in D3D11, renders word-synced lyrics from
+// Liner Desktop (tryliner/desktop) via Direct2D/DirectWrite, and presents in a topmost, click-through
+// window excluded from capture.
 // Requirements: Windows 10 2004+ / Windows 11, game in BORDERLESS / WINDOWED mode.
 
 #define WIN32_LEAN_AND_MEAN
@@ -13,6 +13,8 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -45,6 +47,9 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <cstring>
 #include <cwchar>
 #include <cstdlib>
+
+#include "LinerLyricsBridge.hpp"
+#include "SpatialLyricsEngine.hpp"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "d3d11.lib")
@@ -90,12 +95,25 @@ static const SliderDef kSliders[] = {
 };
 static const int kNumSliders = sizeof(kSliders) / sizeof(kSliders[0]);
 
+struct SpatialSliderDef { const wchar_t* key; const wchar_t* label; float spatial::SpatialParams::*field; float mn, mx, def; };
+static const SpatialSliderDef kSpatialSliders[] = {
+    { L"DepthPlane", L"Depth plane (Z)",  &spatial::SpatialParams::depthPlane,  0.10f,  0.95f, 0.52f },
+    { L"Occlusion",  L"Occlusion",        &spatial::SpatialParams::occlusion,   0.00f,  1.00f, 0.78f },
+    { L"Inertia",    L"Camera inertia",   &spatial::SpatialParams::inertia,     0.00f,  2.00f, 1.00f },
+    { L"Tilt",       L"Perspective tilt", &spatial::SpatialParams::tiltDeg,   -30.00f, 30.00f, 6.00f },
+    { L"Scale",      L"Scale",            &spatial::SpatialParams::scale,       0.50f,  1.80f, 1.00f },
+    { L"AnchorY",    L"Vertical anchor",  &spatial::SpatialParams::anchorY,    -0.45f,  0.45f, 0.18f },
+    { L"Opacity",    L"Opacity",          &spatial::SpatialParams::opacity,     0.15f,  1.00f, 0.92f },
+};
+static const int kNumSpatialSliders = sizeof(kSpatialSliders) / sizeof(kSpatialSliders[0]);
+
 struct Hotkey { const wchar_t* key; const wchar_t* label; int id; UINT mod; UINT vk; };
 static Hotkey g_hotkeys[] = {
-    { L"ToggleEffects", L"Toggle effects",     1, 0,           VK_F8  },
-    { L"ToggleMenu",    L"Open / close menu",  2, 0,           VK_F9  },
-    { L"Quit",          L"Quit ShaderOverlay", 3, MOD_CONTROL, VK_F12 },
-    { L"ReShadeInput",  L"ReShade input mode (focus overlay)", 4, 0, VK_F10 },
+    { L"ToggleEffects", L"Toggle effects",                     1, 0,           VK_F8  },
+    { L"ToggleMenu",    L"Open / close menu",                  2, 0,           VK_F9  },
+    { L"Quit",          L"Quit ShaderOverlay",                 3, MOD_CONTROL, VK_F12 },
+    { L"ReShadeInput",  L"ReShade input mode (focus overlay)", 4, 0,           VK_F10 },
+    { L"ToggleLyrics",  L"Toggle 3D spatial lyrics",           5, 0,           VK_F7  },
 };
 static const int kNumHotkeys = sizeof(g_hotkeys) / sizeof(g_hotkeys[0]);
 
@@ -117,6 +135,12 @@ static ComPtr<ID3D11PixelShader>      g_ps;
 static ComPtr<ID3D11Buffer>           g_cb;
 static ComPtr<ID3D11SamplerState>     g_smp;
 
+static liner::LinerLyricsBridge       g_liner;
+static spatial::SpatialLyricsEngine   g_spatial;
+static spatial::SpatialParams         g_sp{};
+static int                            g_wsPort = 24891;
+static int                            g_cdpPort = 9222;
+
 static Params  g_p{};
 static RECT    g_mon{};
 static HWND    g_overlay = nullptr, g_menu = nullptr, g_prevFg = nullptr;
@@ -137,13 +161,19 @@ static bool    g_effectsOn = true, g_running = true, g_dirty = true, g_haveFrame
 static int     g_monitorIndex = 0;
 static std::wstring g_ini;
 
+static inline bool AnyOverlayActive() { return g_effectsOn || g_sp.enabled; }
+
 // UI state
-enum { H_PANEL = 1, H_CLOSE, H_NAV, H_TOGGLE, H_SLIDER, H_RESET, H_SAVE, H_HOTKEY, H_STREAM, H_PET, H_VERSION, H_CRAB };
+enum {
+    H_PANEL = 1, H_CLOSE, H_NAV, H_TOGGLE, H_SLIDER, H_RESET, H_SAVE, H_HOTKEY,
+    H_STREAM, H_PET, H_VERSION, H_CRAB,
+    H_SP_TOGGLE, H_SP_SLIDER, H_SP_HUD, H_SP_DEBUG, H_SP_PREVIEW
+};
 struct Hit { float x, y, w, h; int type, idx; };
 static std::vector<Hit> g_hits;
 static float   g_s = 1.0f;                 // DPI scale
 static bool    g_uiDirty = true;
-static int     g_page = 0, g_drag = -1, g_capturing = -1, g_hoverType = 0, g_hoverIdx = -1;
+static int     g_page = 0, g_drag = -1, g_dragSpatial = -1, g_capturing = -1, g_hoverType = 0, g_hoverIdx = -1;
 static float   g_tx0 = 0, g_tx1 = 1;       // slider track extents
 static std::wstring g_status;
 static HDC     g_memDC = nullptr;
@@ -249,11 +279,29 @@ static void ResetParams() {
     g_dirty = g_uiDirty = true;
 }
 
+static void ResetSpatialParams() {
+    for (int i = 0; i < kNumSpatialSliders; ++i) g_sp.*(kSpatialSliders[i].field) = kSpatialSliders[i].def;
+    g_sp.hudMask = true;
+    g_sp.debugView = false;
+    g_dirty = g_uiDirty = true;
+}
+
 static void SaveIni() {
     wchar_t b[64];
     for (int i = 0; i < kNumSliders; ++i) {
         swprintf(b, 64, L"%.3f", g_p.*(kSliders[i].field));
         WritePrivateProfileStringW(L"Effects", kSliders[i].key, b, g_ini.c_str());
+    }
+    WritePrivateProfileStringW(L"SpatialLyrics", L"Enabled", g_sp.enabled ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(L"SpatialLyrics", L"HudMask", g_sp.hudMask ? L"1" : L"0", g_ini.c_str());
+    WritePrivateProfileStringW(L"SpatialLyrics", L"DebugView", g_sp.debugView ? L"1" : L"0", g_ini.c_str());
+    swprintf(b, 64, L"%d", g_wsPort);
+    WritePrivateProfileStringW(L"SpatialLyrics", L"WsPort", b, g_ini.c_str());
+    swprintf(b, 64, L"%d", g_cdpPort);
+    WritePrivateProfileStringW(L"SpatialLyrics", L"CdpPort", b, g_ini.c_str());
+    for (int i = 0; i < kNumSpatialSliders; ++i) {
+        swprintf(b, 64, L"%.3f", g_sp.*(kSpatialSliders[i].field));
+        WritePrivateProfileStringW(L"SpatialLyrics", kSpatialSliders[i].key, b, g_ini.c_str());
     }
     for (int i = 0; i < kNumHotkeys; ++i) {
         swprintf(b, 64, L"0x%02X", g_hotkeys[i].vk);
@@ -279,6 +327,8 @@ static void LoadIni() {
     g_ini = (dot == std::wstring::npos ? g_ini : g_ini.substr(0, dot)) + L".ini";
 
     ResetParams();
+    ResetSpatialParams();
+    g_sp.enabled = true;
     if (GetFileAttributesW(g_ini.c_str()) == INVALID_FILE_ATTRIBUTES) { SaveIni(); return; }
 
     wchar_t b[64];
@@ -286,6 +336,19 @@ static void LoadIni() {
         if (GetPrivateProfileStringW(L"Effects", kSliders[i].key, L"", b, 64, g_ini.c_str()) > 0) {
             float v = (float)wcstod(b, nullptr);
             g_p.*(kSliders[i].field) = std::min(kSliders[i].mx, std::max(kSliders[i].mn, v));
+        }
+    }
+    g_sp.enabled   = GetPrivateProfileIntW(L"SpatialLyrics", L"Enabled", 1, g_ini.c_str()) != 0;
+    g_sp.hudMask   = GetPrivateProfileIntW(L"SpatialLyrics", L"HudMask", 1, g_ini.c_str()) != 0;
+    g_sp.debugView = GetPrivateProfileIntW(L"SpatialLyrics", L"DebugView", 0, g_ini.c_str()) != 0;
+    g_wsPort       = (int)GetPrivateProfileIntW(L"SpatialLyrics", L"WsPort", 24891, g_ini.c_str());
+    g_cdpPort      = (int)GetPrivateProfileIntW(L"SpatialLyrics", L"CdpPort", 9222, g_ini.c_str());
+    if (g_wsPort < 1024 || g_wsPort > 65535) g_wsPort = 24891;
+    if (g_cdpPort < 1024 || g_cdpPort > 65535) g_cdpPort = 9222;
+    for (int i = 0; i < kNumSpatialSliders; ++i) {
+        if (GetPrivateProfileStringW(L"SpatialLyrics", kSpatialSliders[i].key, L"", b, 64, g_ini.c_str()) > 0) {
+            float v = (float)wcstod(b, nullptr);
+            g_sp.*(kSpatialSliders[i].field) = std::min(kSpatialSliders[i].mx, std::max(kSpatialSliders[i].mn, v));
         }
     }
     for (int i = 0; i < kNumHotkeys; ++i) {
@@ -381,6 +444,9 @@ static void InitD3D() {
     smd.MaxLOD   = D3D11_FLOAT32_MAX;
     g_dev->CreateSamplerState(&smd, &g_smp);
 
+    // Initialize D2D/DirectWrite + HLSL Compute Shader 3D spatial lyrics engine (non-fatal if unsupported)
+    g_spatial.Init(g_dev.Get(), g_ctx.Get());
+
     hr = CreateDuplication();
     if (FAILED(hr)) Fail(L"Desktop Duplication failed. Try running on the monitor your GPU drives, and close other capture tools that block it.", hr);
 }
@@ -426,9 +492,17 @@ static void EnsureCaptureTexture(ID3D11Texture2D* src) {
 
 static void Draw() {
     if (!g_haveFrame) return;
+
+    // Pass 1: Post-processing (or neutral passthrough if effects are paused while 3D lyrics are active)
+    Params drawP = g_p;
+    if (!g_effectsOn) {
+        drawP.sharpen = 0.0f; drawP.vibrance = 0.0f; drawP.saturation = 1.0f;
+        drawP.contrast = 1.0f; drawP.brightness = 0.0f; drawP.gamma = 1.0f;
+        drawP.temperature = 0.0f; drawP.vignette = 0.0f;
+    }
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-        memcpy(m.pData, &g_p, sizeof(Params));
+        memcpy(m.pData, &drawP, sizeof(Params));
         g_ctx->Unmap(g_cb.Get(), 0);
     }
     D3D11_VIEWPORT vp{ 0, 0, (float)g_outW, (float)g_outH, 0, 1 };
@@ -448,15 +522,20 @@ static void Draw() {
     g_ctx->Draw(3, 0);
     ID3D11ShaderResourceView* nullSrv = nullptr;
     g_ctx->PSSetShaderResources(0, 1, &nullSrv);
+
+    // Pass 2: Lightweight Compute Shader pseudo-depth/odometry + 3D spatial Liner lyrics composite
+    if (g_sp.enabled && g_spatial.IsReady()) {
+        liner::LyricsSnapshot snap;
+        g_liner.GetSnapshot(snap);
+        g_spatial.UpdateAndRender(g_capSrv.Get(), g_rtv.Get(), g_outW, g_outH, snap, g_sp);
+    }
+
     g_swap->Present(0, 0);
     g_dirty = false;
 }
 
 static void FixZOrder();
 // ---------------------------------------------------------------- stream mode (experimental)
-// Normal mode hides the overlay from ALL capture (so Desktop Duplication doesn't feed our own output back in),
-// which also hides it from Discord / OBS. Stream mode instead captures only the game WINDOW
-// (Windows.Graphics.Capture, which never includes other windows), so the overlay can stay visible to capture.
 static void ResizeOverlay(const RECT& r) {
     int w = std::max(16, (int)(r.right - r.left)), h = std::max(16, (int)(r.bottom - r.top));
     if (w == g_outW && h == g_outH && r.left == g_outRect.left && r.top == g_outRect.top) return;
@@ -536,7 +615,7 @@ static bool CapStart(HWND target) {
     if (FAILED(hr)) { CapStop(); g_streamInfo = L"Windows capture failed to start."; return false; }
     ComPtr<WGC::IGraphicsCaptureSession2> s2;
     if (SUCCEEDED(g_session.As(&s2))) s2->put_IsCursorCaptureEnabled(false);
-    ComPtr<WGC::IGraphicsCaptureSession3> s3;          // Windows 11: no yellow capture border
+    ComPtr<WGC::IGraphicsCaptureSession3> s3;
     if (SUCCEEDED(g_session.As(&s3))) s3->put_IsBorderRequired(false);
     if (FAILED(g_session->StartCapture())) { CapStop(); g_streamInfo = L"Windows capture failed to start."; return false; }
     return true;
@@ -563,14 +642,13 @@ static bool CapGrab() {
     }
     ComPtr<ABI::Windows::Foundation::IClosable> c;
     if (SUCCEEDED(frame.As(&c))) c->Close();
-    if (cs.Width > 0 && (cs.Width != g_poolSize.Width || cs.Height != g_poolSize.Height)) {   // window resized
+    if (cs.Width > 0 && (cs.Width != g_poolSize.Width || cs.Height != g_poolSize.Height)) {
         g_poolSize = cs;
         g_pool->Recreate(g_wrtDev.Get(), ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, cs);
     }
     return ok;
 }
 #else
-// MinGW fallback: PrintWindow(PW_RENDERFULLCONTENT). Slower, and some games come out black.
 static HDC     g_pwDC = nullptr;
 static HBITMAP g_pwBmp = nullptr;
 static void*   g_pwBits = nullptr;
@@ -579,7 +657,7 @@ static DWORD   g_pwLast = 0;
 static void CapStop() {}
 static bool CapStart(HWND) { return true; }
 static bool CapGrab() {
-    if (GetTickCount() - g_pwLast < 33) return false;          // ~30 fps cap
+    if (GetTickCount() - g_pwLast < 33) return false;
     g_pwLast = GetTickCount();
     RECT r; GetWindowRect(g_streamTarget, &r);
     int w = r.right - r.left, h = r.bottom - r.top;
@@ -624,7 +702,7 @@ static void SetStreamMode(bool on) {
     g_streamMode = on;
     g_haveFrame = false;
     if (on) {
-        SetWindowDisplayAffinity(g_overlay, WDA_NONE);         // Discord / OBS can see the overlay now
+        SetWindowDisplayAffinity(g_overlay, WDA_NONE);
         g_streamTarget = nullptr;
         HWND fg = GetForegroundWindow();
         HWND pick = IsGoodTarget(fg) ? fg : (IsGoodTarget(g_prevFg) ? g_prevFg : nullptr);
@@ -637,14 +715,13 @@ static void SetStreamMode(bool on) {
         g_streamInfo.clear();
         SetWindowDisplayAffinity(g_overlay, WDA_EXCLUDEFROMCAPTURE);
         ResizeOverlay(g_mon);
-        g_dup.Reset();                                         // fresh desktop capture
-        if (g_effectsOn) ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
+        g_dup.Reset();
+        if (AnyOverlayActive()) ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
         FixZOrder();
     }
     g_dirty = g_uiDirty = true;
 }
 
-// Called ~2x a second: follow alt-tab, window moves and minimize.
 static void StreamHousekeeping() {
     if (!g_streamMode) return;
     HWND fg = GetForegroundWindow();
@@ -652,7 +729,7 @@ static void StreamHousekeeping() {
     if (!g_streamTarget) return;
     if (!IsWindow(g_streamTarget)) { CapStop(); g_streamTarget = nullptr; g_streamInfo = L"Game closed. Waiting for a window."; ShowWindow(g_overlay, SW_HIDE); g_uiDirty = true; return; }
     bool visible = !IsIconic(g_streamTarget) && IsWindowVisible(g_streamTarget);
-    if (g_effectsOn) ShowWindow(g_overlay, (visible && g_haveFrame) ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (AnyOverlayActive()) ShowWindow(g_overlay, (visible && g_haveFrame) ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (visible) ResizeOverlay(TargetBounds(g_streamTarget));
 }
 
@@ -660,13 +737,13 @@ static void RenderFrame() {
     if (g_streamMode) {
         if (g_streamTarget && CapGrab()) {
             Draw();
-            if (g_effectsOn && !IsWindowVisible(g_overlay) && !IsIconic(g_streamTarget)) {
+            if (AnyOverlayActive() && !IsWindowVisible(g_overlay) && !IsIconic(g_streamTarget)) {
                 ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
                 FixZOrder();
             }
         } else {
-            if (g_haveFrame && (g_dirty || g_interactive)) Draw();
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 3, QS_ALLINPUT);
+            if (g_haveFrame && (g_dirty || g_interactive || g_sp.enabled)) Draw();
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 8, QS_ALLINPUT);
         }
         return;
     }
@@ -676,8 +753,11 @@ static void RenderFrame() {
     DXGI_OUTDUPL_FRAME_INFO fi;
     ComPtr<IDXGIResource> res;
     HRESULT hr = g_dup->AcquireNextFrame(16, &fi, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) { if (g_haveFrame && (g_dirty || g_interactive)) Draw(); return; }
-    if (FAILED(hr)) {           // ACCESS_LOST (mode change, UAC, fullscreen switch...)
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (g_haveFrame && (g_dirty || g_interactive || g_sp.enabled)) Draw();
+        return;
+    }
+    if (FAILED(hr)) {
         g_dup.Reset();
         Sleep(50);
         return;
@@ -697,8 +777,8 @@ static void FixZOrder() {
     const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     if (IsWindowVisible(g_menu)) {
         SetWindowPos(g_menu, HWND_TOPMOST, 0, 0, 0, 0, f);
-        if (g_effectsOn) SetWindowPos(g_overlay, g_menu, 0, 0, 0, 0, f);   // effects just below the menu
-    } else if (g_effectsOn) {
+        if (AnyOverlayActive()) SetWindowPos(g_overlay, g_menu, 0, 0, 0, 0, f);
+    } else if (AnyOverlayActive()) {
         SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, f);
     }
 }
@@ -728,14 +808,25 @@ static void RegisterAll(bool showBox) {
 }
 
 static void SetInteractive(bool on);
-static void SetEffects(bool on) {
-    if (!on && g_interactive) SetInteractive(false);
-    g_effectsOn = on;
-    bool show = on && (!g_streamMode || (g_streamTarget && g_haveFrame && !IsIconic(g_streamTarget)));
+
+static void SyncOverlayVisibility() {
+    bool active = AnyOverlayActive();
+    if (!active && g_interactive) SetInteractive(false);
+    bool show = active && (!g_streamMode || (g_streamTarget && g_haveFrame && !IsIconic(g_streamTarget)));
     ShowWindow(g_overlay, show ? SW_SHOWNOACTIVATE : SW_HIDE);
-    if (on) g_dirty = true;
+    if (active) g_dirty = true;
     FixZOrder();
     g_uiDirty = true;
+}
+
+static void SetEffects(bool on) {
+    g_effectsOn = on;
+    SyncOverlayVisibility();
+}
+
+static void SetSpatialEnabled(bool on) {
+    g_sp.enabled = on;
+    SyncOverlayVisibility();
 }
 
 static void PaintMenu();
@@ -744,7 +835,7 @@ static void ShowMenu() {
     if (g_interactive) SetInteractive(false);
     HWND fg = GetForegroundWindow();
     if (fg && fg != g_menu && fg != g_overlay) g_prevFg = fg;
-    ClipCursor(nullptr);                 // games often lock the cursor
+    ClipCursor(nullptr);
     g_uiDirty = true;
     PaintMenu();
     ShowWindow(g_menu, SW_SHOW);
@@ -754,20 +845,18 @@ static void ShowMenu() {
 
 static void HideMenu() {
     if (g_capturing >= 0) { g_capturing = -1; RegisterAll(false); }
-    if (g_drag >= 0) { g_drag = -1; ReleaseCapture(); }
+    if (g_drag >= 0 || g_dragSpatial >= 0) { g_drag = g_dragSpatial = -1; ReleaseCapture(); }
     ShowWindow(g_menu, SW_HIDE);
-    if (g_prevFg && IsWindow(g_prevFg)) ForceForeground(g_prevFg);   // give focus back to the game
+    if (g_prevFg && IsWindow(g_prevFg)) ForceForeground(g_prevFg);
 }
 
 static void ToggleMenu() { if (IsWindowVisible(g_menu)) HideMenu(); else ShowMenu(); }
 
-// ReShade input mode: make the effect window a normal focusable window so ReShade
-// (installed on ShaderOverlay.exe) receives keyboard + mouse and can show its menu.
 static void SetInteractive(bool on) {
     if (on == g_interactive) return;
     if (on) {
         if (IsWindowVisible(g_menu)) HideMenu();
-        if (!g_effectsOn) SetEffects(true);
+        if (!AnyOverlayActive()) SetEffects(true);
         HWND fg = GetForegroundWindow();
         if (fg && fg != g_menu && fg != g_overlay) g_prevFg = fg;
     }
@@ -838,6 +927,14 @@ static void Pill(Graphics& g, float x, float y, float w, float h, const wchar_t*
         StrokeRR(g, x, y, w, h, S(8), 0xFF3A3A3A);
         Text(g, t, fBold, 0xFFE5E5E5, x, y, w, h, 1);
     }
+}
+static void ChipToggle(Graphics& g, float x, float y, float w, float h, const wchar_t* label, bool on, bool hover) {
+    DWORD bg = on ? (hover ? 0xFF254B85 : 0xFF1E3A66) : (hover ? 0xFF2C2C2C : 0xFF222222);
+    DWORD br = on ? 0xFF3B82F6 : 0xFF363636;
+    FillRR(g, x, y, w, h, S(8), bg);
+    StrokeRR(g, x, y, w, h, S(8), br);
+    Circle(g, x + S(14), y + h / 2, S(4), on ? 0xFF60A5FA : 0xFF6B6B6B);
+    Text(g, label, fSmall, on ? 0xFFEDEDED : 0xFFB0B0B0, x + S(24), y, w - S(30), h, 0);
 }
 
 // Colors (Codex-style dark)
@@ -941,16 +1038,16 @@ static void PaintMenu() {
         if (Hov(H_CLOSE)) Text(g, L"\u00D7", fBold, 0xFF4A0000, px + S(16), py + S(15), S(12), S(14), 1);
         AddHit(px + S(14), py + S(14), S(16), S(16), H_CLOSE);
 
-        // version pill (the Codex "Update" button nod)
+        // version pill
         FillRR(g, px + SB - S(62), py + S(12), S(48), S(20), S(10), Hov(H_VERSION) ? 0xFF4280FF : 0xFF2F6FED);
-        Text(g, L"v1.2", fSmall, 0xFFFFFFFF, px + SB - S(62), py + S(12), S(48), S(20), 1);
+        Text(g, L"v1.3", fSmall, 0xFFFFFFFF, px + SB - S(62), py + S(12), S(48), S(20), 1);
         AddHit(px + SB - S(62), py + S(12), S(48), S(20), H_VERSION);
 
-        // nav
-        const wchar_t* navIcon[4] = { L"\uE790", L"\uE765", L"\uE734", L"\uE946" };
-        const wchar_t* navText[4] = { L"Effects", L"Hotkeys", L"Labs", L"About" };
+        // nav (5 pages)
+        const wchar_t* navIcon[5] = { L"\uE790", L"\uE8D6", L"\uE765", L"\uE734", L"\uE946" };
+        const wchar_t* navText[5] = { L"Effects", L"Lyrics 3D", L"Hotkeys", L"Labs", L"About" };
         float ny = py + S(50);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             float x = px + S(10), y = ny + i * S(34), w = SB - S(20), h = S(30);
             if (g_page == i) FillRR(g, x, y, w, h, S(7), C_SEL);
             else if (Hov(H_NAV, i)) FillRR(g, x, y, w, h, S(7), C_HOVER);
@@ -960,17 +1057,22 @@ static void PaintMenu() {
         }
 
         // status section
-        float sy = ny + S(4 * 34 + 22);
+        float sy = ny + S(5 * 34 + 18);
         Text(g, L"Status", fSmall, C_DIM, px + S(20), sy, SB - S(40), S(20));
-        sy += S(26);
+        sy += S(24);
         Circle(g, px + S(26), sy + S(10), S(4), g_effectsOn ? 0xFF22C55E : 0xFF6B6B6B);
         Text(g, g_interactive ? L"ReShade input mode" : g_effectsOn ? L"Effects running" : L"Effects paused", fBody, 0xFFC8C8C8, px + S(38), sy, SB - S(50), S(20));
-        sy += S(26);
+        sy += S(24);
+        liner::SourceKind lsrc = g_liner.ActiveSource();
+        Circle(g, px + S(26), sy + S(10), S(4),
+               !g_sp.enabled ? 0xFF6B6B6B : (lsrc != liner::SourceKind::None ? 0xFF38BDF8 : 0xFFF59E0B));
+        Text(g, !g_sp.enabled ? L"3D Lyrics paused" : liner::SourceKindName(lsrc), fBody, 0xFFC8C8C8, px + S(38), sy, SB - S(50), S(20));
+        sy += S(24);
         wchar_t res[64];
         swprintf(res, 64, L"Monitor %d  \u00B7  %d\u00D7%d", g_monitorIndex + 1, W, H);
         Text(g, res, fBody, 0xFFC8C8C8, px + S(38), sy, SB - S(50), S(20));
         if (g_streamMode) {
-            sy += S(26);
+            sy += S(24);
             Circle(g, px + S(26), sy + S(10), S(4), 0xFFA855F7);
             Text(g, L"Visible to screen share", fBody, 0xFFC8C8C8, px + S(38), sy, SB - S(50), S(20));
         }
@@ -981,12 +1083,12 @@ static void PaintMenu() {
 
         // header
         const float mx = px + SB, mw = PW - SB;
-        const wchar_t* titles[4] = { L"Effects", L"Hotkeys", L"Labs", L"About" };
-        Text(g, titles[g_page], fTitle, C_TEXT, mx + S(22), py, S(200), HDR);
+        const wchar_t* titles[5] = { L"Effects", L"Lyrics 3D", L"Hotkeys", L"Labs", L"About" };
+        Text(g, titles[g_page], fTitle, C_TEXT, mx + S(22), py, S(220), HDR);
         float bx = px + PW - S(20) - S(72);
         Pill(g, bx, py + S(12), S(72), S(28), L"Save", true, Hov(H_SAVE));
         AddHit(bx, py + S(12), S(72), S(28), H_SAVE);
-        if (g_page == 0) {
+        if (g_page == 0 || g_page == 1) {
             bx -= S(82);
             Pill(g, bx, py + S(12), S(72), S(28), L"Reset", false, Hov(H_RESET));
             AddHit(bx, py + S(12), S(72), S(28), H_RESET);
@@ -994,7 +1096,7 @@ static void PaintMenu() {
 
         // content column
         const float cw = std::min(mw - S(80), S(560)), cx = mx + (mw - cw) / 2;
-        float cy = py + HDR + S(14);
+        float cy = py + HDR + S(12);
 
         if (g_page == 0) {
             FillRR(g, cx, cy, cw, S(60), S(12), Hov(H_TOGGLE) ? 0xFF242424 : C_CARD);
@@ -1031,9 +1133,58 @@ static void PaintMenu() {
                 AddHit(g_tx0 - S(10), ry, g_tx1 - g_tx0 + S(20), rowH, H_SLIDER, i);
             }
         } else if (g_page == 1) {
+            // Spatial 3D Lyrics page
+            FillRR(g, cx, cy, cw, S(64), S(12), Hov(H_SP_TOGGLE) ? 0xFF242424 : C_CARD);
+            StrokeRR(g, cx, cy, cw, S(64), S(12), C_CARDBR);
+            Text(g, L"3D Spatial Lyrics (Liner Desktop)", fBold, C_TEXT, cx + S(18), cy + S(10), cw - S(100), S(20));
+            Text(g, g_liner.StatusSummary(), fSmall, lsrc != liner::SourceKind::None ? 0xFF38BDF8 : C_DIM,
+                 cx + S(18), cy + S(32), cw - S(100), S(20));
+            Switch(g, cx + cw - S(56), cy + S(21), g_sp.enabled);
+            AddHit(cx, cy, cw, S(64), H_SP_TOGGLE);
+            cy += S(64 + 14);
+
+            Text(g, L"Depth, Inertia & Perspective (HLSL Compute Shaders)", fSmall, C_DIM, cx + S(4), cy, cw, S(18));
+            cy += S(22);
+            const float rowH = S(40), cardH = S(10) + rowH * kNumSpatialSliders;
+            FillRR(g, cx, cy, cw, cardH, S(12), C_CARD);
+            StrokeRR(g, cx, cy, cw, cardH, S(12), C_CARDBR);
+            g_tx0 = cx + S(164);
+            g_tx1 = cx + cw - S(78);
+            for (int i = 0; i < kNumSpatialSliders; ++i) {
+                const SpatialSliderDef& d = kSpatialSliders[i];
+                float rx = cx + S(6), ry = cy + S(5) + i * rowH, rw = cw - S(12);
+                bool active = g_dragSpatial == i || (g_dragSpatial < 0 && Hov(H_SP_SLIDER, i));
+                if (active) FillRR(g, rx, ry, rw, rowH, S(8), 0xFF262626);
+                Text(g, d.label, fBody, C_TEXT, rx + S(14), ry, S(140), rowH);
+
+                float v = g_sp.*(d.field), n = (v - d.mn) / (d.mx - d.mn);
+                float ty = ry + rowH / 2, kx = g_tx0 + n * (g_tx1 - g_tx0);
+                FillRR(g, g_tx0, ty - S(2), g_tx1 - g_tx0, S(4), S(2), 0xFF3A3A3A);
+                if (kx > g_tx0) FillRR(g, g_tx0, ty - S(2), kx - g_tx0, S(4), S(2), 0xFF38BDF8);
+                Circle(g, kx, ty, active ? S(8) : S(7), 0xFFFFFFFF);
+
+                wchar_t vb[32];
+                if (i == 3) swprintf(vb, 32, L"%.0f\u00B0", v);
+                else        swprintf(vb, 32, L"%.2f", v);
+                Text(g, vb, fBody, active ? C_TEXT : 0xFFB0B0B0, g_tx1 + S(10), ry, cx + cw - S(20) - (g_tx1 + S(10)), rowH, 2);
+                AddHit(g_tx0 - S(10), ry, g_tx1 - g_tx0 + S(20), rowH, H_SP_SLIDER, i);
+            }
+            cy += cardH + S(14);
+
+            // Feature chips row: HUD Masking, Depth Debug PIP, Demo Preview
+            float gap = S(10), chipW = (cw - gap * 2) / 3.0f, chipH = S(34);
+            ChipToggle(g, cx, cy, chipW, chipH, L"HUD Masking", g_sp.hudMask, Hov(H_SP_HUD));
+            AddHit(cx, cy, chipW, chipH, H_SP_HUD);
+
+            ChipToggle(g, cx + chipW + gap, cy, chipW, chipH, L"Depth Debug PIP", g_sp.debugView, Hov(H_SP_DEBUG));
+            AddHit(cx + chipW + gap, cy, chipW, chipH, H_SP_DEBUG);
+
+            ChipToggle(g, cx + (chipW + gap) * 2, cy, chipW, chipH, L"Demo Preview", g_liner.IsDemoPreview(), Hov(H_SP_PREVIEW));
+            AddHit(cx + (chipW + gap) * 2, cy, chipW, chipH, H_SP_PREVIEW);
+        } else if (g_page == 2) {
             Text(g, L"Keyboard shortcuts", fSmall, C_DIM, cx + S(4), cy, cw, S(18));
             cy += S(24);
-            const float rowH = S(56), cardH = rowH * kNumHotkeys;
+            const float rowH = S(52), cardH = rowH * kNumHotkeys;
             FillRR(g, cx, cy, cw, cardH, S(12), C_CARD);
             StrokeRR(g, cx, cy, cw, cardH, S(12), C_CARDBR);
             for (int i = 0; i < kNumHotkeys; ++i) {
@@ -1053,7 +1204,7 @@ static void PaintMenu() {
                  fSmall, C_DIM, cx + S(4), cy, cw - S(8), S(40), 0, true);
             if (!g_status.empty())
                 Text(g, g_status, fSmall, 0xFFF59E0B, cx + S(4), cy + S(44), cw - S(8), S(40), 0, true);
-        } else if (g_page == 2) {
+        } else if (g_page == 3) {
             Text(g, L"Experimental", fSmall, C_DIM, cx + S(4), cy, cw, S(18));
             cy += S(24);
             const float cardH = S(128);
@@ -1062,7 +1213,7 @@ static void PaintMenu() {
             Text(g, L"Show effects in screen share", fBold, C_TEXT, cx + S(18), cy + S(12), cw - S(160), S(20));
             FillRR(g, cx + S(212), cy + S(13), S(40), S(18), S(9), 0xFF3B2A55);
             Text(g, L"BETA", fSmall, 0xFFD8B4FE, cx + S(212), cy + S(13), S(40), S(18), 1);
-            Text(g, L"Discord / OBS full-screen share will see your effects and ReShade. Captures the focused game window "
+            Text(g, L"Discord / OBS full-screen share will see your effects, 3D lyrics, and ReShade. Captures the focused game window "
                     L"instead of the screen. Borderless / windowed games only, costs some FPS, and the overlay covers "
                     L"anything on top of the game.",
                  fSmall, C_DIM, cx + S(18), cy + S(36), cw - S(100), S(60), 0, true);
@@ -1085,19 +1236,19 @@ static void PaintMenu() {
                 AddHit(cx, cy, cw, S(60), H_PET);
             }
         } else {
-            FillRR(g, cx, cy, cw, S(300), S(12), C_CARD);
-            StrokeRR(g, cx, cy, cw, S(300), S(12), C_CARDBR);
-            Text(g, L"ShaderOverlay 1.2", fTitle, C_TEXT, cx + S(20), cy + S(16), cw - S(40), S(26));
+            FillRR(g, cx, cy, cw, S(350), S(12), C_CARD);
+            StrokeRR(g, cx, cy, cw, S(350), S(12), C_CARDBR);
+            Text(g, L"ShaderOverlay 1.3", fTitle, C_TEXT, cx + S(20), cy + S(16), cw - S(40), S(26));
             Text(g,
-                 L"Captures your screen, runs the effects on your GPU (Direct3D 11) and draws the result in a click-through "
-                 L"window over the game. Nothing is injected into the game process.\n\n"
+                 L"Captures your screen, runs GPU post-processing & HLSL Compute Shader pseudo-depth (Optical Flow, "
+                 L"Visual Odometry, Sobel contrast & static HUD masking) and draws 3D spatial lyrics from Liner Desktop "
+                 L"via Direct2D/DirectWrite in a click-through window. Nothing is injected into the game.\n\n"
                  L"\u2022  Run games in Borderless or Windowed mode.\n"
-                 L"\u2022  Using ReShade on ShaderOverlay.exe? Press F10 first, then ReShade's key. F10 again goes back to the game.\n"
-                 L"\u2022  If the game runs as administrator, run ShaderOverlay as administrator too.\n"
-                 L"\u2022  The tray icon also opens this menu (left-click) or quits (right-click).\n"
-                 L"\u2022  Click outside this panel or press Esc to close the menu.\n"
+                 L"\u2022  Liner sync priority: Local WebSocket (:24891) \u2192 CDP (--remote-debugging-port=9222) \u2192 UI Automation \u2192 Windows SMTC.\n"
+                 L"\u2022  Press F7 to toggle 3D lyrics, F8 for effects, F9 for this menu, F10 for ReShade input.\n"
+                 L"\u2022  Use Depth Debug PIP in the Lyrics 3D tab to tune depth plane (Z) and occlusion.\n"
                  L"\u2022  Settings live in ShaderOverlay.ini next to the exe.",
-                 fBody, 0xFFC8C8C8, cx + S(20), cy + S(52), cw - S(40), S(240), 0, true);
+                 fBody, 0xFFC8C8C8, cx + S(20), cy + S(52), cw - S(40), S(290), 0, true);
         }
 
         // pet
@@ -1109,11 +1260,12 @@ static void PaintMenu() {
             DrawCrab(g, g_petX, cyb, S(3));
             AddHit(g_petX, cyb - S(10), kCrabW * S(3), kCrabH * S(3) + S(10), H_CRAB);
         }
-        if (g_page != 1 && !g_status.empty() && g_status.find(L"Clawd") != std::wstring::npos)
+        if (g_page != 2 && !g_status.empty() && g_status.find(L"Clawd") != std::wstring::npos)
             Text(g, g_status, fSmall, 0xFFD97757, mx, py + PH - S(62) - kCrabH * S(3), mw, S(20), 1);
 
         // footer hint
-        std::wstring hint = VkName(g_hotkeys[0].mod, g_hotkeys[0].vk) + L"  effects    \u00B7    " +
+        std::wstring hint = VkName(g_hotkeys[4].mod, g_hotkeys[4].vk) + L"  lyrics    \u00B7    " +
+                            VkName(g_hotkeys[0].mod, g_hotkeys[0].vk) + L"  effects    \u00B7    " +
                             VkName(g_hotkeys[1].mod, g_hotkeys[1].vk) + L"  menu    \u00B7    Esc  close";
         Text(g, hint, fSmall, 0xFF6E6E6E, mx, py + PH - S(36), mw, S(24), 1);
     }
@@ -1135,34 +1287,44 @@ static int HitTest(float x, float y) {
 }
 
 static void SliderFromX(float x) {
-    if (g_drag < 0) return;
-    const SliderDef& d = kSliders[g_drag];
-    float n = std::min(1.0f, std::max(0.0f, (x - g_tx0) / (g_tx1 - g_tx0)));
-    g_p.*(d.field) = d.mn + n * (d.mx - d.mn);
-    g_dirty = g_uiDirty = true;
+    if (g_drag >= 0) {
+        const SliderDef& d = kSliders[g_drag];
+        float n = std::min(1.0f, std::max(0.0f, (x - g_tx0) / (g_tx1 - g_tx0)));
+        g_p.*(d.field) = d.mn + n * (d.mx - d.mn);
+        g_dirty = g_uiDirty = true;
+    } else if (g_dragSpatial >= 0) {
+        const SpatialSliderDef& d = kSpatialSliders[g_dragSpatial];
+        float n = std::min(1.0f, std::max(0.0f, (x - g_tx0) / (g_tx1 - g_tx0)));
+        g_sp.*(d.field) = d.mn + n * (d.mx - d.mn);
+        g_dirty = g_uiDirty = true;
+    }
 }
 
 static void StartCapture(int i) {
     g_capturing = i;
     g_status.clear();
-    for (int k = 0; k < kNumHotkeys; ++k) UnregisterHotKey(g_menu, g_hotkeys[k].id);   // let keys reach us
+    for (int k = 0; k < kNumHotkeys; ++k) UnregisterHotKey(g_menu, g_hotkeys[k].id);
     g_uiDirty = true;
 }
 
 static void OnClick(HWND h, float x, float y, bool dbl) {
     int hi = HitTest(x, y);
-    if (hi < 0) { HideMenu(); return; }                 // clicked the backdrop
+    if (hi < 0) { HideMenu(); return; }
     Hit t = g_hits[hi];
     if (g_capturing >= 0 && t.type != H_HOTKEY) { g_capturing = -1; RegisterAll(false); }
     switch (t.type) {
     case H_CLOSE:  HideMenu(); return;
     case H_NAV:    g_page = t.idx; break;
     case H_TOGGLE: SetEffects(!g_effectsOn); break;
-    case H_RESET:  ResetParams(); break;
-    case H_SAVE:   SaveIni(); if (g_page == 1) g_status = L"Saved."; break;
+    case H_RESET:  if (g_page == 1) ResetSpatialParams(); else ResetParams(); break;
+    case H_SAVE:   SaveIni(); if (g_page == 2) g_status = L"Saved."; break;
     case H_STREAM: SetStreamMode(!g_streamMode); break;
     case H_PET:    g_petOn = !g_petOn; break;
     case H_CRAB:   g_petJump = 8; g_petHeart = 12; break;
+    case H_SP_TOGGLE:  SetSpatialEnabled(!g_sp.enabled); break;
+    case H_SP_HUD:     g_sp.hudMask = !g_sp.hudMask; g_dirty = true; break;
+    case H_SP_DEBUG:   g_sp.debugView = !g_sp.debugView; g_dirty = true; break;
+    case H_SP_PREVIEW: g_liner.SetDemoPreview(!g_liner.IsDemoPreview()); g_dirty = true; break;
     case H_VERSION: {
         DWORD now = GetTickCount();
         g_versionClicks = (now - g_versionClickT < 1500) ? g_versionClicks + 1 : 1;
@@ -1182,6 +1344,16 @@ static void OnClick(HWND h, float x, float y, bool dbl) {
             SliderFromX(x);
         }
         break;
+    case H_SP_SLIDER:
+        if (dbl) {
+            g_sp.*(kSpatialSliders[t.idx].field) = kSpatialSliders[t.idx].def;
+            g_dirty = true;
+        } else {
+            g_dragSpatial = t.idx;
+            SetCapture(h);
+            SliderFromX(x);
+        }
+        break;
     }
     g_uiDirty = true;
 }
@@ -1190,6 +1362,7 @@ static void ShowTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"Open menu");
     AppendMenuW(m, MF_STRING | (g_effectsOn ? MF_CHECKED : 0), 2, L"Effects enabled");
+    AppendMenuW(m, MF_STRING | (g_sp.enabled ? MF_CHECKED : 0), 4, L"3D Lyrics enabled");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Quit");
     POINT pt; GetCursorPos(&pt);
@@ -1198,6 +1371,7 @@ static void ShowTrayMenu() {
     DestroyMenu(m);
     if (cmd == 1) ShowMenu();
     else if (cmd == 2) SetEffects(!g_effectsOn);
+    else if (cmd == 4) SetSpatialEnabled(!g_sp.enabled);
     else if (cmd == 3) g_running = false;
 }
 
@@ -1209,6 +1383,7 @@ static LRESULT CALLBACK MenuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case 2: ToggleMenu(); break;
         case 3: g_running = false; break;
         case 4: SetInteractive(!g_interactive); break;
+        case 5: SetSpatialEnabled(!g_sp.enabled); break;
         }
         return 0;
     case WM_APP_TRAY:
@@ -1222,11 +1397,11 @@ static LRESULT CALLBACK MenuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         OnClick(h, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), true);
         return 0;
     case WM_LBUTTONUP:
-        if (g_drag >= 0) { g_drag = -1; ReleaseCapture(); g_uiDirty = true; }
+        if (g_drag >= 0 || g_dragSpatial >= 0) { g_drag = g_dragSpatial = -1; ReleaseCapture(); g_uiDirty = true; }
         return 0;
     case WM_MOUSEMOVE: {
         float x = (float)GET_X_LPARAM(lp), y = (float)GET_Y_LPARAM(lp);
-        if (g_drag >= 0) SliderFromX(x);
+        if (g_drag >= 0 || g_dragSpatial >= 0) SliderFromX(x);
         int hi = HitTest(x, y);
         int ht = hi >= 0 ? g_hits[hi].type : 0, hx = hi >= 0 ? g_hits[hi].idx : -1;
         if (ht != g_hoverType || hx != g_hoverIdx) { g_hoverType = ht; g_hoverIdx = hx; g_uiDirty = true; }
@@ -1240,6 +1415,11 @@ static LRESULT CALLBACK MenuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const SliderDef& d = kSliders[g_hits[hi].idx];
             float step = (d.mx - d.mn) / 100.0f * (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.0f : -1.0f);
             g_p.*(d.field) = std::min(d.mx, std::max(d.mn, g_p.*(d.field) + step));
+            g_dirty = g_uiDirty = true;
+        } else if (hi >= 0 && g_hits[hi].type == H_SP_SLIDER) {
+            const SpatialSliderDef& d = kSpatialSliders[g_hits[hi].idx];
+            float step = (d.mx - d.mn) / 100.0f * (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.0f : -1.0f);
+            g_sp.*(d.field) = std::min(d.mx, std::max(d.mn, g_sp.*(d.field) + step));
             g_dirty = g_uiDirty = true;
         }
         return 0;
@@ -1332,18 +1512,16 @@ static void CreateWindows(HINSTANCE hi) {
     mc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassExW(&mc);
 
-    // Full-desktop, per-pixel-alpha, always-on-top menu window
     g_menu = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         L"ShaderOverlayMenu", L"ShaderOverlay Menu", WS_POPUP,
         g_mon.left, g_mon.top, W, H, nullptr, nullptr, hi, nullptr);
     if (!g_menu) Fail(L"Could not create menu window.", HRESULT_FROM_WIN32(GetLastError()));
-    SetWindowDisplayAffinity(g_menu, WDA_EXCLUDEFROMCAPTURE);   // never bake the menu into the effect pass
+    SetWindowDisplayAffinity(g_menu, WDA_EXCLUDEFROMCAPTURE);
 
     typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
     if (auto fn = (GetDpiForWindowFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"))
         g_s = fn(g_menu) / 96.0f;
     if (g_s < 1.0f) g_s = 1.0f;
-    // make sure the panel fits on small screens
     { float fit = std::min(W / 960.0f, H / 660.0f); if (g_s > fit) g_s = std::max(0.75f, fit); }
 
     BITMAPINFO bi = {};
@@ -1396,11 +1574,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (!SelectOutput(g_monitorIndex) && !SelectOutput(0)) Fail(L"No monitor output found.");
     CreateWindows(hi);
     InitD3D();
+    g_liner.Start(g_wsPort, g_cdpPort);
     RegisterAll(true);
 
-    SetEffects(g_effectsOn);
+    SyncOverlayVisibility();
     if (g_streamMode) SetStreamMode(true);
-    ShowMenu();   // show on first launch so you know it's running
+    ShowMenu();
 
     DWORD lastTop = GetTickCount();
     MSG msg;
@@ -1419,13 +1598,19 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         }
         if (g_uiDirty && IsWindowVisible(g_menu)) PaintMenu();
 
-        // Borderless games like to grab topmost; re-assert every half second.
-        if (GetTickCount() - lastTop > 500) { lastTop = GetTickCount(); FixZOrder(); StreamHousekeeping(); }
+        if (GetTickCount() - lastTop > 500) {
+            lastTop = GetTickCount();
+            FixZOrder();
+            StreamHousekeeping();
+            if (IsWindowVisible(g_menu) && g_page == 1) g_uiDirty = true; // refresh live Liner status
+        }
 
-        if (g_effectsOn) RenderFrame();
+        if (AnyOverlayActive()) RenderFrame();
         else MsgWaitForMultipleObjects(0, nullptr, FALSE, 30, QS_ALLINPUT);
     }
 
+    g_liner.Stop();
+    g_spatial.Shutdown();
     CapStop();
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     for (int i = 0; i < kNumHotkeys; ++i) UnregisterHotKey(g_menu, g_hotkeys[i].id);
